@@ -3,7 +3,9 @@ package audio
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 )
@@ -14,11 +16,21 @@ const audioMagic = "bw  "
 // The format stores a 4-byte little-endian header size at offset 0,
 // followed by the 4-byte magic "bw  " at offset 4.
 func IsBgiAudioFile(path string) (bool, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return false, err
 	}
-	return IsBgiAudioBytes(data), nil
+	defer f.Close()
+
+	var hdr [8]byte
+	n, err := io.ReadFull(f, hdr[:])
+	if err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return false, nil
+		}
+		return false, err
+	}
+	return IsBgiAudioBytes(hdr[:n]), nil
 }
 
 // IsBgiAudioBytes reports whether data starts with a BGI "bw  " audio header.
@@ -54,11 +66,16 @@ func ExtractBgiAudioBytesToOgg(data []byte, outputPath string) error {
 	}
 	payload := data[headerSize:end]
 
-	if err := os.MkdirAll(filepath.Dir(outputPath), 0o755); err != nil {
-		return fmt.Errorf("audio: failed to create output directory: %w", err)
-	}
 	if err := os.WriteFile(outputPath, payload, 0o644); err != nil {
-		return fmt.Errorf("audio: failed to write %s: %w", outputPath, err)
+		if errors.Is(err, os.ErrNotExist) {
+			if mkErr := os.MkdirAll(filepath.Dir(outputPath), 0o755); mkErr != nil {
+				return fmt.Errorf("audio: failed to create output directory: %w", mkErr)
+			}
+			err = os.WriteFile(outputPath, payload, 0o644)
+		}
+		if err != nil {
+			return fmt.Errorf("audio: failed to write %s: %w", outputPath, err)
+		}
 	}
 	return nil
 }

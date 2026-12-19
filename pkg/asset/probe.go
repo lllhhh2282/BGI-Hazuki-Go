@@ -3,6 +3,8 @@ package asset
 
 import (
 	"bytes"
+	"errors"
+	"io"
 	"os"
 
 	"github.com/lllhhh2282/BGI-Hazuki-Go/internal/bse"
@@ -60,6 +62,12 @@ func ReadAssetData(path string) ([]byte, AssetInfo, error) {
 		return nil, makeInfo(Unknown, "error", ""), err
 	}
 
+	return DecodeAssetBytesInPlace(raw)
+}
+
+// DecodeAssetBytes strips any BSE 1.0 wrapper from raw without mutating it and
+// returns the usable payload together with its detected asset kind.
+func DecodeAssetBytes(raw []byte) ([]byte, AssetInfo, error) {
 	if bse.IsBseContainer(raw) {
 		data, err := bse.DecryptBse(raw)
 		if err != nil {
@@ -67,15 +75,58 @@ func ReadAssetData(path string) ([]byte, AssetInfo, error) {
 		}
 		return data, probeAssetBytes(data), nil
 	}
+	return raw, probeAssetBytes(raw), nil
+}
 
+// DecodeAssetBytesInPlace strips any BSE 1.0 wrapper from raw in place (when
+// present) and returns the usable payload together with its detected asset kind.
+// Callers must own raw and must not rely on its prior contents after this call.
+func DecodeAssetBytesInPlace(raw []byte) ([]byte, AssetInfo, error) {
+	if bse.IsBseContainer(raw) {
+		data, err := bse.DecryptBseInPlace(raw)
+		if err != nil {
+			return nil, makeInfo(Unknown, "bse-error", ""), err
+		}
+		return data, probeAssetBytes(data), nil
+	}
 	return raw, probeAssetBytes(raw), nil
 }
 
 // ProbeAsset inspects the file at path and returns its asset kind and metadata.
-// BSE-wrapped files are decrypted before the inner type is recognised.
+// BSE-wrapped files are decrypted (header + first 64 bytes only) before the
+// inner type is recognised, avoiding reading the entire file into memory.
 func ProbeAsset(path string) (AssetInfo, error) {
-	_, info, err := ReadAssetData(path)
-	return info, err
+	st, err := os.Stat(path)
+	if err != nil {
+		return makeInfo(Unknown, "not-a-file", ""), err
+	}
+	if st.IsDir() {
+		return makeInfo(Unknown, "not-a-file", ""), nil
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		return makeInfo(Unknown, "error", ""), err
+	}
+	defer f.Close()
+
+	// 80 bytes = 16-byte BSE header + 64-byte BSE encrypted prefix, which is
+	// sufficient both to validate/decrypt BSE and to match all asset magics.
+	var prefix [80]byte
+	n, err := io.ReadFull(f, prefix[:])
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return makeInfo(Unknown, "error", ""), err
+	}
+	head := prefix[:n]
+
+	if bse.IsBseContainer(head) {
+		decrypted, err := bse.DecryptBseInPlace(head)
+		if err != nil {
+			return makeInfo(Unknown, "bse-error", ""), err
+		}
+		return probeAssetBytes(decrypted), nil
+	}
+	return probeAssetBytes(head), nil
 }
 
 // ProbeAssetBytes inspects an in-memory byte slice and returns its asset kind.

@@ -37,22 +37,29 @@ hazuki --help
 
 ```bash
 hazuki unpack game.arc -o ./output
+hazuki unpack ./data -o ./output -j 8 --png-level fast -q
 ```
 
-会自动剥离 BSE 加密，将 CBG 转为 PNG、DSC 脚本提取为 `.hazuki.txt`（若 DSC 内嵌图片则保存为 PNG）、BW 音频提取为 OGG；无法识别的文件会原样保留。
+会流式并行解包并自动剥离 BSE 加密，将 CBG 转为 PNG、DSC 脚本提取为 `.hazuki.txt`（若 DSC 内嵌图片则保存为 PNG）、BW 音频提取为 OGG；无法识别的文件会原样保留。
+
+常用性能参数：
+- `-j, --jobs`：并发工作线程数（默认 `0`，自动使用全部 CPU 核心）
+- `--png-level`：PNG 压缩级别，可选 `fast`（默认，极速无损）、`default`（标准压缩，体积更小）、`none`（不压缩，CPU 最快）
+- `-q, --quiet`：静默模式，关闭逐文件日志以减少终端 I/O 开销
 
 ### 图片转换
 
 ```bash
 hazuki img image.cbg      # 解码为 image.png
 hazuki img image.png      # 编码为 image.cbg
-hazuki img ./cg           # 递归处理目录
+hazuki img ./cg -j 8      # 递归并发处理目录
 ```
 
 ### 音频提取
 
 ```bash
 hazuki audio bgm.bw
+hazuki audio ./bgm -j 8
 ```
 
 ### 脚本文本提取与应用

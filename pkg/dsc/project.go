@@ -10,12 +10,11 @@ import (
 
 // SaveTextProject writes a TextProject to a UTF-8-BOM .hazuki.txt file.
 func SaveTextProject(project *TextProject, scriptPath, outputPath string) error {
-	content, err := makeProjectText(project, scriptPath)
+	data, err := makeProjectBytes(project, scriptPath)
 	if err != nil {
 		return err
 	}
-	bytes := append([]byte{0xEF, 0xBB, 0xBF}, []byte(content)...)
-	return os.WriteFile(outputPath, bytes, 0o644)
+	return os.WriteFile(outputPath, data, 0o644)
 }
 
 // LoadTextProject reads a .hazuki.txt project file.
@@ -30,60 +29,99 @@ func LoadTextProject(path string) (*TextProject, error) {
 	return parseProjectText(string(data))
 }
 
-func makeProjectText(project *TextProject, scriptPath string) (string, error) {
+func makeProjectBytes(project *TextProject, scriptPath string) ([]byte, error) {
 	if project == nil {
-		return "", fmt.Errorf("nil project")
+		return nil, fmt.Errorf("nil project")
 	}
-	var b strings.Builder
-	b.WriteString(projectMagic)
-	b.WriteByte('\n')
-	b.WriteString("# script_name=")
-	b.WriteString(filepath.Base(scriptPath))
-	b.WriteByte('\n')
-	b.WriteString("# container=")
-	b.WriteString(containerToString(project.ContainerKind))
-	b.WriteByte('\n')
-	b.WriteString("# decode_cp=")
-	b.WriteString(strconv.FormatUint(uint64(project.DecodeCodepage), 10))
-	b.WriteByte('\n')
-	b.WriteString("# encode_cp=")
-	b.WriteString(strconv.FormatUint(uint64(project.EncodeCodepage), 10))
-	b.WriteByte('\n')
-	b.WriteByte('\n')
+	buf := make([]byte, 0, 256+len(project.Entries)*160)
+	buf = append(buf, 0xEF, 0xBB, 0xBF)
+	buf = append(buf, projectMagic...)
+	buf = append(buf, '\n')
+	buf = append(buf, "# script_name="...)
+	buf = append(buf, filepath.Base(scriptPath)...)
+	buf = append(buf, '\n')
+	buf = append(buf, "# container="...)
+	buf = append(buf, containerToString(project.ContainerKind)...)
+	buf = append(buf, '\n')
+	buf = append(buf, "# decode_cp="...)
+	buf = strconv.AppendUint(buf, uint64(project.DecodeCodepage), 10)
+	buf = append(buf, '\n')
+	buf = append(buf, "# encode_cp="...)
+	buf = strconv.AppendUint(buf, uint64(project.EncodeCodepage), 10)
+	buf = append(buf, '\n', '\n')
 
-	for _, entry := range project.Entries {
-		b.WriteString("[ENTRY]\n")
-		b.WriteString(fmt.Sprintf("id=%04d\n", entry.Index))
-		b.WriteString("kind=")
-		b.WriteString(ToString(entry.Kind))
-		b.WriteByte('\n')
-		b.WriteString(fmt.Sprintf("text_offset=%08X\n", entry.TextOffset))
-		b.WriteString("code_offsets=")
-		b.WriteString(joinHexOffsets(entry.CodeOffsets))
-		b.WriteByte('\n')
-		b.WriteString("comment=")
-		b.WriteString(EscapeProjectText(entry.Comment))
-		b.WriteByte('\n')
-		b.WriteString("src=")
-		b.WriteString(EscapeProjectText(entry.OriginalText))
-		b.WriteByte('\n')
-		b.WriteString("dst=")
-		b.WriteString(EscapeProjectText(entry.TranslationText))
-		b.WriteByte('\n')
-		b.WriteByte('\n')
+	for i := range project.Entries {
+		entry := &project.Entries[i]
+		buf = append(buf, "[ENTRY]\nid="...)
+		buf = appendUintPad4(buf, entry.Index)
+		buf = append(buf, "\nkind="...)
+		buf = append(buf, ToString(entry.Kind)...)
+		buf = append(buf, "\ntext_offset="...)
+		buf = appendHex8(buf, entry.TextOffset)
+		buf = append(buf, "\ncode_offsets="...)
+		for j, off := range entry.CodeOffsets {
+			if j > 0 {
+				buf = append(buf, ',')
+			}
+			buf = appendHex8(buf, off)
+		}
+		buf = append(buf, "\ncomment="...)
+		buf = appendEscapedProjectText(buf, entry.Comment)
+		buf = append(buf, "\nsrc="...)
+		buf = appendEscapedProjectText(buf, entry.OriginalText)
+		buf = append(buf, "\ndst="...)
+		buf = appendEscapedProjectText(buf, entry.TranslationText)
+		buf = append(buf, '\n', '\n')
 	}
-	return b.String(), nil
+	return buf, nil
 }
 
-func joinHexOffsets(offsets []uint32) string {
-	var b strings.Builder
-	for i, off := range offsets {
-		if i > 0 {
-			b.WriteByte(',')
-		}
-		b.WriteString(fmt.Sprintf("%08X", off))
+func appendUintPad4(buf []byte, v uint32) []byte {
+	if v < 10000 {
+		return append(buf,
+			byte('0'+(v/1000)%10),
+			byte('0'+(v/100)%10),
+			byte('0'+(v/10)%10),
+			byte('0'+v%10),
+		)
 	}
-	return b.String()
+	return strconv.AppendUint(buf, uint64(v), 10)
+}
+
+func appendHex8(buf []byte, v uint32) []byte {
+	return append(buf,
+		hexDigitsUpper[(v>>28)&0xF],
+		hexDigitsUpper[(v>>24)&0xF],
+		hexDigitsUpper[(v>>20)&0xF],
+		hexDigitsUpper[(v>>16)&0xF],
+		hexDigitsUpper[(v>>12)&0xF],
+		hexDigitsUpper[(v>>8)&0xF],
+		hexDigitsUpper[(v>>4)&0xF],
+		hexDigitsUpper[v&0xF],
+	)
+}
+
+func appendEscapedProjectText(buf []byte, value string) []byte {
+	start := 0
+	for i := 0; i < len(value); i++ {
+		var esc string
+		switch value[i] {
+		case '\\':
+			esc = "\\\\"
+		case '\n':
+			esc = "\\n"
+		case '\r':
+			esc = "\\r"
+		case '\t':
+			esc = "\\t"
+		default:
+			continue
+		}
+		buf = append(buf, value[start:i]...)
+		buf = append(buf, esc...)
+		start = i + 1
+	}
+	return append(buf, value[start:]...)
 }
 
 func parseHexOffsets(value string) []uint32 {

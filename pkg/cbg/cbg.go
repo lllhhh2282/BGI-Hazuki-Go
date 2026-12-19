@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 )
 
@@ -48,11 +49,21 @@ var (
 
 // IsCbgFile reports whether path points to a CBG file.
 func IsCbgFile(path string) (bool, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return false, err
 	}
-	return IsCbgBytes(data), nil
+	defer f.Close()
+
+	var hdr [magicSize]byte
+	n, err := io.ReadFull(f, hdr[:])
+	if err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return false, nil
+		}
+		return false, err
+	}
+	return IsCbgBytes(hdr[:n]), nil
 }
 
 // IsCbgBytes reports whether data starts with the CBG magic.

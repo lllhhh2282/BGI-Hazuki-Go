@@ -10,42 +10,114 @@ import (
 // ErrInvalidRLE is returned when RLE data is malformed.
 var ErrInvalidRLE = errors.New("invalid RLE data")
 
-// DecodeRLE decodes the CBG v1 RLE stream.
+// DecodeRLE decodes the CBG v1 RLE stream into a newly allocated slice.
 // Format alternates: [nonzero_len:varint] [nonzero_bytes] [zero_len:varint] ...
 func DecodeRLE(data []byte, expectedLen int) ([]byte, error) {
 	if expectedLen < 0 {
 		return nil, ErrInvalidRLE
 	}
-	r := bytes.NewReader(data)
-	out := make([]byte, 0, expectedLen)
+	return decodeRLECore(data, expectedLen, make([]byte, expectedLen), true)
+}
 
-	for len(out) < expectedLen {
-		nonzeroLen, err := binutil.ReadVarInt(r)
-		if err != nil {
-			return nil, err
+// DecodeRLEInto decodes the CBG v1 RLE stream into dst (reusing its backing
+// array if cap(dst) >= expectedLen) and only zeroes zero-run segments, avoiding
+// full-buffer pre-zeroing when reusing a pooled buffer.
+func DecodeRLEInto(data []byte, expectedLen int, dst []byte) ([]byte, error) {
+	if expectedLen < 0 {
+		return nil, ErrInvalidRLE
+	}
+	if cap(dst) < expectedLen {
+		return decodeRLECore(data, expectedLen, make([]byte, expectedLen), true)
+	}
+	return decodeRLECore(data, expectedLen, dst[:expectedLen], false)
+}
+
+func decodeRLECore(data []byte, expectedLen int, out []byte, alreadyZeroed bool) ([]byte, error) {
+	pos := 0
+	dst := 0
+	dataLen := len(data)
+
+	for dst < expectedLen {
+		var nonzeroLen uint32
+		if pos >= dataLen {
+			return nil, binutil.ErrUnexpectedEOF
 		}
-		if int(nonzeroLen) > expectedLen-len(out) {
+		b := data[pos]
+		pos++
+		if b < 0x80 {
+			nonzeroLen = uint32(b)
+		} else {
+			nonzeroLen = uint32(b & 0x7F)
+			shift := uint32(7)
+			for {
+				if pos >= dataLen {
+					return nil, binutil.ErrUnexpectedEOF
+				}
+				b = data[pos]
+				pos++
+				nonzeroLen |= uint32(b&0x7F) << shift
+				if b&0x80 == 0 {
+					break
+				}
+				shift += 7
+				if shift >= 32 {
+					return nil, binutil.ErrVarIntTooLong
+				}
+			}
+		}
+
+		n := int(nonzeroLen)
+		if n < 0 || n > expectedLen-dst {
 			return nil, ErrInvalidRLE
 		}
-		buf := make([]byte, nonzeroLen)
-		if _, err := r.Read(buf); err != nil {
-			return nil, err
+		if n > 0 {
+			if pos+n > dataLen {
+				return nil, binutil.ErrUnexpectedEOF
+			}
+			copy(out[dst:dst+n], data[pos:pos+n])
+			pos += n
+			dst += n
 		}
-		out = append(out, buf...)
-		if len(out) >= expectedLen {
+		if dst >= expectedLen {
 			break
 		}
-		zeroLen, err := binutil.ReadVarInt(r)
-		if err != nil {
-			return nil, err
+
+		var zeroLen uint32
+		if pos >= dataLen {
+			return nil, binutil.ErrUnexpectedEOF
 		}
-		if int(zeroLen) > expectedLen-len(out) {
+		b = data[pos]
+		pos++
+		if b < 0x80 {
+			zeroLen = uint32(b)
+		} else {
+			zeroLen = uint32(b & 0x7F)
+			shift := uint32(7)
+			for {
+				if pos >= dataLen {
+					return nil, binutil.ErrUnexpectedEOF
+				}
+				b = data[pos]
+				pos++
+				zeroLen |= uint32(b&0x7F) << shift
+				if b&0x80 == 0 {
+					break
+				}
+				shift += 7
+				if shift >= 32 {
+					return nil, binutil.ErrVarIntTooLong
+				}
+			}
+		}
+
+		z := int(zeroLen)
+		if z < 0 || z > expectedLen-dst {
 			return nil, ErrInvalidRLE
 		}
-		out = append(out, make([]byte, zeroLen)...)
-	}
-	if len(out) != expectedLen {
-		return nil, ErrInvalidRLE
+		if !alreadyZeroed && z > 0 {
+			clear(out[dst : dst+z])
+		}
+		dst += z
 	}
 	return out, nil
 }

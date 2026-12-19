@@ -80,15 +80,12 @@ func getScriptConfig(compiled []byte) ScriptConfig {
 	return getVer000Config()
 }
 
+var textBoundaryMarker = []byte{0x1B, 0x00, 0x00, 0x00}
+
 // FindTextBoundary locates the start of the text pool by scanning for the
 // last "1B 00 00 00" marker. If none is found, it returns len(compiled).
 func FindTextBoundary(compiled []byte) uint32 {
-	var found int = -1
-	for pos := 0; pos+4 <= len(compiled); pos++ {
-		if compiled[pos] == 0x1B && compiled[pos+1] == 0x00 && compiled[pos+2] == 0x00 && compiled[pos+3] == 0x00 {
-			found = pos
-		}
-	}
+	found := bytes.LastIndex(compiled, textBoundaryMarker)
 	if found == -1 {
 		return uint32(len(compiled))
 	}
@@ -97,28 +94,28 @@ func FindTextBoundary(compiled []byte) uint32 {
 
 // ParseTextSlots splits the text pool bytes into null-terminated slots.
 func ParseTextSlots(textBytes []byte) []TextSlot {
-	var slots []TextSlot
 	if len(textBytes) == 0 || (len(textBytes) == 1 && textBytes[0] == 0) {
-		return slots
+		return nil
 	}
 
+	slots := make([]TextSlot, 0, bytes.Count(textBytes, []byte{0})+1)
 	position := 0
 	for position < len(textBytes) {
-		end := position
-		for end < len(textBytes) && textBytes[end] != 0 {
-			end++
+		rel := bytes.IndexByte(textBytes[position:], 0)
+		var end int
+		if rel == -1 {
+			end = len(textBytes)
+		} else {
+			end = position + rel
 		}
 		slots = append(slots, TextSlot{
 			Offset: uint32(position),
-			Bytes:  append([]byte(nil), textBytes[position:end]...),
+			Bytes:  textBytes[position:end:end],
 		})
 		if end == len(textBytes) {
 			break
 		}
 		position = end + 1
-		if position == len(textBytes) {
-			break
-		}
 	}
 	return slots
 }
@@ -182,8 +179,8 @@ func finishScriptLayout(layout *ScriptLayout) (*ScriptLayout, error) {
 		return nil, fmt.Errorf("script section boundaries are invalid")
 	}
 
-	layout.HeaderBytes = append([]byte(nil), layout.CompiledData[:headerSize]...)
-	layout.CodeBytes = append([]byte(nil), layout.CompiledData[headerSize:textBoundary]...)
+	layout.HeaderBytes = layout.CompiledData[:headerSize:headerSize]
+	layout.CodeBytes = layout.CompiledData[headerSize:textBoundary:textBoundary]
 	textBytes := layout.CompiledData[textBoundary:]
 	layout.TextSlots = ParseTextSlots(textBytes)
 	return layout, nil

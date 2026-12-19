@@ -2,13 +2,67 @@ package cbg
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
+	"image/png"
+	"math/bits"
 	"os"
+	"runtime"
 	"sort"
 
 	"github.com/lllhhh2282/BGI-Hazuki-Go/internal/binutil"
 	"github.com/lllhhh2282/BGI-Hazuki-Go/internal/codec"
+	"github.com/lllhhh2282/BGI-Hazuki-Go/internal/fastpng"
 )
+
+var (
+	rleScratchPool    = make(chan []byte, max(4, runtime.NumCPU()))
+	packedScratchPool = make(chan []byte, max(4, runtime.NumCPU()))
+)
+
+func getRleScratch(size int) []byte {
+	select {
+	case b := <-rleScratchPool:
+		if cap(b) >= size {
+			return b[:size]
+		}
+	default:
+	}
+	return make([]byte, size)
+}
+
+func putRleScratch(b []byte) {
+	const maxRetain = 8 * 1024 * 1024
+	if b == nil || cap(b) > maxRetain {
+		return
+	}
+	select {
+	case rleScratchPool <- b[:0]:
+	default:
+	}
+}
+
+func getPackedScratch(size int) []byte {
+	select {
+	case b := <-packedScratchPool:
+		if cap(b) >= size {
+			return b[:size]
+		}
+	default:
+	}
+	return nil
+}
+
+func putPackedScratch(b []byte) {
+	const maxRetain = 16 * 1024 * 1024
+	if b == nil || cap(b) > maxRetain {
+		return
+	}
+	select {
+	case packedScratchPool <- b[:0]:
+	default:
+	}
+}
 
 // DecodeCbg decodes a CBG image file into a RasterImage.
 func DecodeCbg(path string) (*RasterImage, error) {
@@ -40,7 +94,13 @@ func DecodeCbgBytes(data []byte) (*RasterImage, error) {
 		return nil, fmt.Errorf("cbg: encrypted length %d exceeds file size", hdr.EncLength)
 	}
 
-	encrypted := make([]byte, hdr.EncLength)
+	var encryptedStack [512]byte
+	var encrypted []byte
+	if int(hdr.EncLength) <= len(encryptedStack) {
+		encrypted = encryptedStack[:hdr.EncLength]
+	} else {
+		encrypted = make([]byte, hdr.EncLength)
+	}
 	copy(encrypted, data[headerSize:headerSize+int(hdr.EncLength)])
 	actualSum, actualXor, err := decrypt(encrypted, hdr.Key)
 	if err != nil {
@@ -56,81 +116,217 @@ func DecodeCbgBytes(data []byte) (*RasterImage, error) {
 	case 1:
 		return decodeV1(hdr, encrypted, compressed)
 	case 2:
-		return decodeV2(hdr, encrypted, data[headerSize+int(hdr.EncLength):])
+		return decodeV2(hdr, encrypted, compressed)
 	default:
 		return nil, fmt.Errorf("cbg: unsupported version %d", hdr.Version)
 	}
 }
 
-// ===================== CBG Version 1 (Huffman + RLE) =====================
+// DecodeCbgBytesToPng decodes CBG image bytes and writes them directly to a
+// PNG file at outputPath. For CBG v1 with BestSpeed/NoCompression, this fuses
+// decoding and PNG encoding using pooled pixel buffers, completely skipping
+// intermediate BGRA32 expansion for 24-bit BGR and 8-bit grayscale images.
+func DecodeCbgBytesToPng(data []byte, outputPath string, level png.CompressionLevel) error {
+	if len(data) < headerSize {
+		return fmt.Errorf("cbg: file too small (%d bytes)", len(data))
+	}
+	if !bytes.Equal(data[:magicSize], magic) {
+		return ErrNotCbg
+	}
 
-type huffmanCode struct {
-	bits     uint32
-	bitCount int
-	weight   uint32
+	hdr, err := readHeader(data)
+	if err != nil {
+		return err
+	}
+	if int(hdr.EncLength) > len(data)-headerSize {
+		return fmt.Errorf("cbg: encrypted length %d exceeds file size", hdr.EncLength)
+	}
+
+	var encryptedStack [512]byte
+	var encrypted []byte
+	if int(hdr.EncLength) <= len(encryptedStack) {
+		encrypted = encryptedStack[:hdr.EncLength]
+	} else {
+		encrypted = make([]byte, hdr.EncLength)
+	}
+	copy(encrypted, data[headerSize:headerSize+int(hdr.EncLength)])
+	actualSum, actualXor, err := decrypt(encrypted, hdr.Key)
+	if err != nil {
+		return fmt.Errorf("cbg: decrypt failed: %w", err)
+	}
+	if actualSum != hdr.ChecksumSum || actualXor != hdr.ChecksumXor {
+		return fmt.Errorf("cbg: checksum mismatch")
+	}
+
+	compressed := data[headerSize+int(hdr.EncLength):]
+
+	if hdr.Version == 1 && (level == png.BestSpeed || level == png.NoCompression) {
+		return decodeV1DirectToPng(hdr, encrypted, compressed, outputPath, level)
+	}
+
+	var img *RasterImage
+	switch hdr.Version {
+	case 1:
+		img, err = decodeV1(hdr, encrypted, compressed)
+	case 2:
+		img, err = decodeV2(hdr, encrypted, compressed)
+	default:
+		return fmt.Errorf("cbg: unsupported version %d", hdr.Version)
+	}
+	if err != nil {
+		return err
+	}
+	return SavePngInPlaceWithCompression(img, outputPath, level)
 }
 
-type huffmanNode struct {
-	isLeaf bool
-	weight uint32
-	value  int
-	left   int
-	right  int
-	order  int
+func decodeV1DirectToPng(hdr *cbgHeader, decrypted, compressed []byte, outputPath string, level png.CompressionLevel) error {
+	if hdr.BitsPerPixel != 8 && hdr.BitsPerPixel != 16 && hdr.BitsPerPixel != 24 && hdr.BitsPerPixel != 32 {
+		return fmt.Errorf("cbg v1: unsupported bits per pixel %d", hdr.BitsPerPixel)
+	}
+	channels := hdr.BitsPerPixel / 8
+
+	freqs, err := readFrequencies(decrypted)
+	if err != nil {
+		return fmt.Errorf("cbg v1: %w", err)
+	}
+	tree := buildHuffmanTree(freqs)
+	if tree == nil {
+		return fmt.Errorf("cbg v1: failed to build huffman tree")
+	}
+
+	rleSize := int(hdr.IntermediateLength)
+	rleBuf := getRleScratch(rleSize)
+	defer putRleScratch(rleBuf)
+
+	rleData, err := huffmanDecodeInto(compressed, rleSize, tree, rleBuf)
+	if err != nil {
+		return fmt.Errorf("cbg v1: huffman decode failed: %w", err)
+	}
+
+	w := int(hdr.Width)
+	h := int(hdr.Height)
+	expectedPacked := w * h * int(channels)
+	packedBuf := getPackedScratch(expectedPacked)
+	packed, err := codec.DecodeRLEInto(rleData, expectedPacked, packedBuf)
+	if err != nil {
+		if packedBuf != nil {
+			putPackedScratch(packedBuf)
+		}
+		return fmt.Errorf("cbg v1: RLE decode failed: %w", err)
+	}
+	defer putPackedScratch(packed)
+
+	reverseAverageSampling(packed, uint32(w), uint32(h), channels)
+
+	switch channels {
+	case 1:
+		return fastpng.EncodeFile(outputPath, packed, w, h, fastpng.FormatGray8, false, level)
+	case 3:
+		return fastpng.EncodeFile(outputPath, packed, w, h, fastpng.FormatBGR24, false, level)
+	case 4:
+		hasAlpha := pixelsHaveAlpha(packed)
+		return fastpng.EncodeFile(outputPath, packed, w, h, fastpng.FormatBGRA32, hasAlpha, level)
+	default:
+		img := unpackPixels(packed, uint32(w), uint32(h), channels)
+		return SavePngInPlaceWithCompression(img, outputPath, level)
+	}
 }
 
-type huffmanTree struct {
-	nodes []huffmanNode
-	codes [256]huffmanCode
-	root  int
-}
+// ===================== Fast MSB Bit Reader & Lookup Table =====================
 
-// msbBitReader reads bits from a byte slice in big-endian bit order.
+const (
+	wordBits        = bits.UintSize // 32 on 32-bit arch, 64 on 64-bit arch
+	huffLutBits     = 11
+	huffLutSize     = 1 << huffLutBits
+	huffLutContinue = uint32(0x80000000)
+	huffLutInvalid  = uint32(0xFFFFFFFF)
+)
+
+// msbBitReader reads bits from a byte slice in big-endian bit order using a
+// native-word left-aligned bit buffer (32-bit on 32-bit arches, 64-bit on 64-bit).
 type msbBitReader struct {
-	data      []byte
-	bytePos   int
-	bitPos    uint8 // 0 = MSB
-	cache     byte
-	cacheBits int
+	data []byte
+	pos  int
+	buf  uint
+	bits int
 }
 
-func newMsbBitReader(data []byte) *msbBitReader {
-	return &msbBitReader{data: data}
+func newMsbBitReader(data []byte) msbBitReader {
+	r := msbBitReader{data: data}
+	r.refill()
+	return r
+}
+
+func (r *msbBitReader) refill() {
+	if wordBits == 64 {
+		for r.bits <= 32 && r.pos+4 <= len(r.data) {
+			v := uint(binary.BigEndian.Uint32(r.data[r.pos:]))
+			r.buf |= v << uint(32-r.bits)
+			r.pos += 4
+			r.bits += 32
+		}
+	} else {
+		for r.bits <= 16 && r.pos+2 <= len(r.data) {
+			v := uint(r.data[r.pos])<<8 | uint(r.data[r.pos+1])
+			r.buf |= v << uint(16-r.bits)
+			r.pos += 2
+			r.bits += 16
+		}
+	}
+	for r.bits <= wordBits-8 && r.pos < len(r.data) {
+		r.buf |= uint(r.data[r.pos]) << uint(wordBits-8-r.bits)
+		r.pos++
+		r.bits += 8
+	}
 }
 
 func (r *msbBitReader) readBit() (int, error) {
-	if r.cacheBits == 0 {
-		if r.bytePos >= len(r.data) {
+	if r.bits == 0 {
+		r.refill()
+		if r.bits == 0 {
 			return 0, binutil.ErrUnexpectedEOF
 		}
-		r.cache = r.data[r.bytePos]
-		r.bytePos++
-		r.cacheBits = 8
 	}
-	r.cacheBits--
-	return int((r.cache >> uint(r.cacheBits)) & 1), nil
+	bit := int(r.buf >> (wordBits - 1))
+	r.buf <<= 1
+	r.bits--
+	return bit, nil
 }
 
 func (r *msbBitReader) readBits(n int) (int, error) {
+	if n == 0 {
+		return 0, nil
+	}
 	if n < 0 || n > 32 {
 		return 0, fmt.Errorf("cbg: invalid bit count %d", n)
 	}
-	v := 0
-	for i := 0; i < n; i++ {
-		bit, err := r.readBit()
+	if wordBits == 32 && n > 24 {
+		hi, err := r.readBits(n - 16)
 		if err != nil {
 			return 0, err
 		}
-		v = (v << 1) | bit
+		lo, err := r.readBits(16)
+		if err != nil {
+			return 0, err
+		}
+		return (hi << 16) | lo, nil
 	}
+	if r.bits < n {
+		r.refill()
+		if r.bits < n {
+			return 0, binutil.ErrUnexpectedEOF
+		}
+	}
+	v := int(r.buf >> uint(wordBits-n))
+	r.buf <<= uint(n)
+	r.bits -= n
 	return v, nil
 }
 
-func (r *msbBitReader) cacheBitsVal() int { return r.cacheBits }
-
 func (r *msbBitReader) alignByte() {
-	if r.cacheBits > 0 && r.cacheBits < 8 {
-		r.cacheBits = 0
+	if skip := r.bits & 7; skip != 0 {
+		r.buf <<= uint(skip)
+		r.bits -= skip
 	}
 }
 
@@ -172,11 +368,36 @@ func (w *msbBitWriter) finish() []byte {
 	return w.buf.Bytes()
 }
 
+// ===================== CBG Version 1 (Huffman + RLE) =====================
+
+type huffmanCode struct {
+	bits     uint32
+	bitCount int
+	weight   uint32
+}
+
+type huffmanNode struct {
+	isLeaf bool
+	weight uint32
+	value  int
+	left   int
+	right  int
+	order  int
+}
+
+type huffmanTree struct {
+	nodes []huffmanNode
+	codes [256]huffmanCode
+	lut   [huffLutSize]uint32
+	root  int
+}
+
 func buildHuffmanTree(frequencies [256]uint32) *huffmanTree {
 	tree := &huffmanTree{root: -1}
 	tree.nodes = make([]huffmanNode, 0, 512)
-	active := make([]int, 0, 256)
 
+	var leaves [256]int
+	leafCount := 0
 	for sym := 0; sym < 256; sym++ {
 		if frequencies[sym] == 0 {
 			continue
@@ -187,26 +408,55 @@ func buildHuffmanTree(frequencies [256]uint32) *huffmanTree {
 			value:  sym,
 			order:  sym,
 		})
-		active = append(active, len(tree.nodes)-1)
+		leaves[leafCount] = len(tree.nodes) - 1
+		leafCount++
 	}
-	if len(active) == 0 {
+	if leafCount == 0 {
 		return nil
 	}
 
-	nextOrder := 256
-	for len(active) > 1 {
-		sort.Slice(active, func(i, j int) bool {
-			a := &tree.nodes[active[i]]
-			b := &tree.nodes[active[j]]
-			if a.weight != b.weight {
-				return a.weight < b.weight
-			}
-			return a.order < b.order
-		})
-		left := active[0]
-		right := active[1]
-		active = active[2:]
+	// Sort initial leaves once by (weight, order).
+	leafSlice := leaves[:leafCount]
+	sort.Slice(leafSlice, func(i, j int) bool {
+		a := &tree.nodes[leafSlice[i]]
+		b := &tree.nodes[leafSlice[j]]
+		if a.weight != b.weight {
+			return a.weight < b.weight
+		}
+		return a.order < b.order
+	})
 
+	// Two-queue merge: merged internal nodes have non-decreasing weight and
+	// strictly increasing order, producing the exact same tree in O(N).
+	var merged [256]int
+	lHead, mHead, mTail := 0, 0, 0
+	popMin := func() int {
+		if lHead < leafCount && mHead < mTail {
+			a := &tree.nodes[leafSlice[lHead]]
+			b := &tree.nodes[merged[mHead]]
+			if a.weight < b.weight || (a.weight == b.weight && a.order < b.order) {
+				idx := leafSlice[lHead]
+				lHead++
+				return idx
+			}
+			idx := merged[mHead]
+			mHead++
+			return idx
+		}
+		if lHead < leafCount {
+			idx := leafSlice[lHead]
+			lHead++
+			return idx
+		}
+		idx := merged[mHead]
+		mHead++
+		return idx
+	}
+
+	nextOrder := 256
+	for (leafCount - lHead) + (mTail - mHead) > 1 {
+		left := popMin()
+		right := popMin()
 		parent := huffmanNode{
 			isLeaf: false,
 			weight: tree.nodes[left].weight + tree.nodes[right].weight,
@@ -216,9 +466,10 @@ func buildHuffmanTree(frequencies [256]uint32) *huffmanTree {
 		}
 		nextOrder++
 		tree.nodes = append(tree.nodes, parent)
-		active = append(active, len(tree.nodes)-1)
+		merged[mTail] = len(tree.nodes) - 1
+		mTail++
 	}
-	tree.root = active[0]
+	tree.root = popMin()
 
 	var assign func(nodeIndex int, bits uint32, bitCount int)
 	assign = func(nodeIndex int, bits uint32, bitCount int) {
@@ -235,6 +486,40 @@ func buildHuffmanTree(frequencies [256]uint32) *huffmanTree {
 		assign(node.right, (bits<<1)|1, bitCount+1)
 	}
 	assign(tree.root, 0, 0)
+
+	if !tree.nodes[tree.root].isLeaf {
+		var fillLut func(nodeIdx int, code uint32, depth int)
+		fillLut = func(nodeIdx int, code uint32, depth int) {
+			if nodeIdx < 0 {
+				shift := huffLutBits - depth
+				start := int(code << shift)
+				end := start + (1 << shift)
+				for i := start; i < end; i++ {
+					tree.lut[i] = huffLutInvalid
+				}
+				return
+			}
+			node := &tree.nodes[nodeIdx]
+			if node.isLeaf {
+				shift := huffLutBits - depth
+				start := int(code << shift)
+				end := start + (1 << shift)
+				entry := (uint32(depth) << 16) | uint32(node.value)
+				for i := start; i < end; i++ {
+					tree.lut[i] = entry
+				}
+				return
+			}
+			if depth == huffLutBits {
+				tree.lut[code] = huffLutContinue | uint32(nodeIdx)
+				return
+			}
+			fillLut(node.left, code<<1, depth+1)
+			fillLut(node.right, (code<<1)|1, depth+1)
+		}
+		fillLut(tree.root, 0, 0)
+	}
+
 	return tree
 }
 
@@ -242,32 +527,260 @@ func huffmanDecode(bitstream []byte, outputSize int, tree *huffmanTree) ([]byte,
 	if outputSize < 0 {
 		return nil, fmt.Errorf("cbg: invalid decode size")
 	}
-	out := make([]byte, 0, outputSize)
+	return huffmanDecodeInto(bitstream, outputSize, tree, make([]byte, outputSize))
+}
+
+func huffmanDecodeInto(bitstream []byte, outputSize int, tree *huffmanTree, out []byte) ([]byte, error) {
+	if outputSize < 0 {
+		return nil, fmt.Errorf("cbg: invalid decode size")
+	}
+	if len(out) < outputSize {
+		out = make([]byte, outputSize)
+	} else {
+		out = out[:outputSize]
+	}
+	if outputSize == 0 {
+		return out, nil
+	}
 	if tree.nodes[tree.root].isLeaf {
-		for i := 0; i < outputSize; i++ {
-			out = append(out, byte(tree.nodes[tree.root].value))
+		val := byte(tree.nodes[tree.root].value)
+		for i := range out {
+			out[i] = val
 		}
 		return out, nil
 	}
 
-	reader := newMsbBitReader(bitstream)
-	for len(out) < outputSize {
-		idx := tree.root
-		for !tree.nodes[idx].isLeaf {
+	nodes := tree.nodes
+	lut := &tree.lut
+	srcLen := len(bitstream)
+	srcPos := 0
+	bitPos := 0
+	pos := 0
+
+	if wordBits == 64 {
+		// Variant-4 batch decode: 1 big-endian uint64 load yields >= 57 valid bits,
+		// decoding up to 5 symbols per load (5 * 11 = 55 <= 57) with no inner refill check.
+		for pos+5 <= outputSize && srcPos+8 <= srcLen {
+			bitBuf := binary.BigEndian.Uint64(bitstream[srcPos:]) << uint(bitPos)
+			consumed := bitPos
+
+			e0 := lut[bitBuf>>(64-huffLutBits)]
+			if e0 < huffLutContinue {
+				l0 := int(e0 >> 16)
+				bitBuf <<= uint(l0)
+				consumed += l0
+				e1 := lut[bitBuf>>(64-huffLutBits)]
+				if e1 < huffLutContinue {
+					l1 := int(e1 >> 16)
+					bitBuf <<= uint(l1)
+					consumed += l1
+					e2 := lut[bitBuf>>(64-huffLutBits)]
+					if e2 < huffLutContinue {
+						l2 := int(e2 >> 16)
+						bitBuf <<= uint(l2)
+						consumed += l2
+						e3 := lut[bitBuf>>(64-huffLutBits)]
+						if e3 < huffLutContinue {
+							l3 := int(e3 >> 16)
+							bitBuf <<= uint(l3)
+							consumed += l3
+							e4 := lut[bitBuf>>(64-huffLutBits)]
+							if e4 < huffLutContinue {
+								l4 := int(e4 >> 16)
+								consumed += l4
+								dst := out[pos : pos+5]
+								dst[0] = byte(e0)
+								dst[1] = byte(e1)
+								dst[2] = byte(e2)
+								dst[3] = byte(e3)
+								dst[4] = byte(e4)
+								pos += 5
+								srcPos += consumed >> 3
+								bitPos = consumed & 7
+								continue
+							}
+							dst := out[pos : pos+4]
+							dst[0] = byte(e0)
+							dst[1] = byte(e1)
+							dst[2] = byte(e2)
+							dst[3] = byte(e3)
+							pos += 4
+						} else {
+							dst := out[pos : pos+3]
+							dst[0] = byte(e0)
+							dst[1] = byte(e1)
+							dst[2] = byte(e2)
+							pos += 3
+						}
+					} else {
+						out[pos] = byte(e0)
+						out[pos+1] = byte(e1)
+						pos += 2
+					}
+				} else {
+					out[pos] = byte(e0)
+					pos++
+				}
+			}
+
+			// Slow path for a code longer than huffLutBits starting at (srcPos, consumed).
+			srcPos += consumed >> 3
+			bitPos = consumed & 7
+			if srcPos+8 > srcLen {
+				break
+			}
+			slowBuf := binary.BigEndian.Uint64(bitstream[srcPos:]) << uint(bitPos)
+			entry := lut[slowBuf>>(64-huffLutBits)]
+			var idx int
+			var bitsUsed int
+			if entry == huffLutInvalid {
+				idx = tree.root
+			} else {
+				slowBuf <<= huffLutBits
+				bitsUsed = huffLutBits
+				idx = int(entry & 0x7FFFFFFF)
+			}
+			// Walk remaining bits using slowBuf while bits remain (up to 64-bitPos >= 57).
+			avail := 64 - bitPos - bitsUsed
+			for !nodes[idx].isLeaf {
+				if avail == 0 {
+					total := bitPos + bitsUsed
+					srcPos += total >> 3
+					bitPos = total & 7
+					if srcPos >= srcLen {
+						return nil, fmt.Errorf("cbg: huffman decode truncated: %w", binutil.ErrUnexpectedEOF)
+					}
+					slowBuf = uint64(bitstream[srcPos]) << (56 + uint(bitPos))
+					avail = 8 - bitPos
+					bitsUsed = 0
+				}
+				bit := slowBuf >> 63
+				slowBuf <<= 1
+				bitsUsed++
+				avail--
+				if bit == 0 {
+					idx = nodes[idx].left
+				} else {
+					idx = nodes[idx].right
+				}
+				if idx < 0 {
+					return nil, fmt.Errorf("cbg: invalid huffman branch")
+				}
+			}
+			out[pos] = byte(nodes[idx].value)
+			pos++
+			total := bitPos + bitsUsed
+			srcPos += total >> 3
+			bitPos = total & 7
+		}
+	} else {
+		// 32-bit fast path: keep bit state in local 32-bit registers to minimize register pressure.
+		var bitBuf uint
+		bitCount := 0
+		for pos < outputSize && srcPos+4 <= srcLen {
+			if bitCount < huffLutBits {
+				v := uint(bitstream[srcPos])<<8 | uint(bitstream[srcPos+1])
+				bitBuf |= v << uint(16-bitCount)
+				srcPos += 2
+				bitCount += 16
+			}
+			entry := lut[bitBuf>>(wordBits-huffLutBits)]
+			if entry < huffLutContinue {
+				codeLen := int(entry >> 16)
+				bitBuf <<= uint(codeLen)
+				bitCount -= codeLen
+				out[pos] = byte(entry)
+				pos++
+				continue
+			}
+
+			var idx int
+			if entry == huffLutInvalid {
+				idx = tree.root
+			} else {
+				bitBuf <<= huffLutBits
+				bitCount -= huffLutBits
+				idx = int(entry & 0x7FFFFFFF)
+			}
+			for !nodes[idx].isLeaf {
+				if bitCount == 0 {
+					if srcPos >= srcLen {
+						return nil, fmt.Errorf("cbg: huffman decode truncated: %w", binutil.ErrUnexpectedEOF)
+					}
+					bitBuf = uint(bitstream[srcPos]) << (wordBits - 8)
+					srcPos++
+					bitCount = 8
+				}
+				bit := bitBuf >> (wordBits - 1)
+				bitBuf <<= 1
+				bitCount--
+				if bit == 0 {
+					idx = nodes[idx].left
+				} else {
+					idx = nodes[idx].right
+				}
+				if idx < 0 {
+					return nil, fmt.Errorf("cbg: invalid huffman branch")
+				}
+			}
+			out[pos] = byte(nodes[idx].value)
+			pos++
+		}
+		srcPos = srcPos - ((bitCount + 7) >> 3)
+		bitPos = (8 - (bitCount & 7)) & 7
+	}
+
+	// Safe tail path near end of bitstream.
+	reader := msbBitReader{data: bitstream, pos: srcPos}
+	reader.refill()
+	if bitPos > 0 {
+		reader.buf <<= uint(bitPos)
+		reader.bits -= bitPos
+	}
+	for pos < outputSize {
+		if reader.bits < huffLutBits {
+			reader.refill()
+		}
+		entry := lut[reader.buf>>(wordBits-huffLutBits)]
+		if entry < huffLutContinue {
+			codeLen := int(entry >> 16)
+			if reader.bits < codeLen {
+				return nil, fmt.Errorf("cbg: huffman decode truncated: %w", binutil.ErrUnexpectedEOF)
+			}
+			reader.buf <<= uint(codeLen)
+			reader.bits -= codeLen
+			out[pos] = byte(entry)
+			pos++
+			continue
+		}
+
+		var idx int
+		if entry == huffLutInvalid {
+			idx = tree.root
+		} else {
+			if reader.bits < huffLutBits {
+				return nil, fmt.Errorf("cbg: huffman decode truncated: %w", binutil.ErrUnexpectedEOF)
+			}
+			reader.buf <<= huffLutBits
+			reader.bits -= huffLutBits
+			idx = int(entry & 0x7FFFFFFF)
+		}
+		for !nodes[idx].isLeaf {
 			bit, err := reader.readBit()
 			if err != nil {
 				return nil, fmt.Errorf("cbg: huffman decode truncated: %w", err)
 			}
 			if bit == 0 {
-				idx = tree.nodes[idx].left
+				idx = nodes[idx].left
 			} else {
-				idx = tree.nodes[idx].right
+				idx = nodes[idx].right
 			}
 			if idx < 0 {
 				return nil, fmt.Errorf("cbg: invalid huffman branch")
 			}
 		}
-		out = append(out, byte(tree.nodes[idx].value))
+		out[pos] = byte(nodes[idx].value)
+		pos++
 	}
 	return out, nil
 }
@@ -284,11 +797,25 @@ func huffmanEncode(input []byte, tree *huffmanTree) []byte {
 
 func readFrequencies(data []byte) ([256]uint32, error) {
 	var freqs [256]uint32
-	r := bytes.NewReader(data)
+	pos := 0
+	n := len(data)
 	for i := range freqs {
-		v, err := binutil.ReadVarInt(r)
-		if err != nil {
-			return freqs, fmt.Errorf("cbg: failed to read frequency %d: %w", i, err)
+		var v uint32
+		var shift uint32
+		for {
+			if pos >= n {
+				return freqs, fmt.Errorf("cbg: failed to read frequency %d: %w", i, binutil.ErrUnexpectedEOF)
+			}
+			b := data[pos]
+			pos++
+			v |= uint32(b&0x7F) << shift
+			if b&0x80 == 0 {
+				break
+			}
+			shift += 7
+			if shift >= 32 {
+				return freqs, fmt.Errorf("cbg: failed to read frequency %d: %w", i, binutil.ErrVarIntTooLong)
+			}
 		}
 		freqs[i] = v
 	}
@@ -296,83 +823,163 @@ func readFrequencies(data []byte) ([256]uint32, error) {
 }
 
 func reverseAverageSampling(pixels []byte, width, height, channels uint32) {
-	if len(pixels) == 0 {
+	if len(pixels) == 0 || width == 0 || height == 0 {
 		return
 	}
-	stride := int(width) * int(channels)
+	w := int(width)
+	h := int(height)
+	ch := int(channels)
+	stride := w * ch
 
-	// First row.
-	for x := 1; x < int(width); x++ {
-		idx := x * int(channels)
-		for c := 0; c < int(channels); c++ {
-			pixels[idx+c] += pixels[idx-int(channels)+c]
+	switch ch {
+	case 4:
+		row0 := pixels[:stride]
+		b, g, r, a := row0[0], row0[1], row0[2], row0[3]
+		for i := 4; i < stride; i += 4 {
+			b += row0[i+0]
+			g += row0[i+1]
+			r += row0[i+2]
+			a += row0[i+3]
+			row0[i+0], row0[i+1], row0[i+2], row0[i+3] = b, g, r, a
 		}
-	}
+		for y := 1; y < h; y++ {
+			rowOff := y * stride
+			prev := pixels[rowOff-stride : rowOff]
+			cur := pixels[rowOff : rowOff+stride]
+			_ = prev[stride-1]
+			_ = cur[stride-1]
 
-	for y := 1; y < int(height); y++ {
-		rowOff := y * stride
-		for c := 0; c < int(channels); c++ {
-			pixels[rowOff+c] += pixels[rowOff-stride+c]
+			b = cur[0] + prev[0]
+			g = cur[1] + prev[1]
+			r = cur[2] + prev[2]
+			a = cur[3] + prev[3]
+			cur[0], cur[1], cur[2], cur[3] = b, g, r, a
+
+			for i := 4; i < stride; i += 4 {
+				b = cur[i+0] + byte((uint32(b)+uint32(prev[i+0]))>>1)
+				g = cur[i+1] + byte((uint32(g)+uint32(prev[i+1]))>>1)
+				r = cur[i+2] + byte((uint32(r)+uint32(prev[i+2]))>>1)
+				a = cur[i+3] + byte((uint32(a)+uint32(prev[i+3]))>>1)
+				cur[i+0], cur[i+1], cur[i+2], cur[i+3] = b, g, r, a
+			}
 		}
-		for x := 1; x < int(width); x++ {
-			idx := rowOff + x*int(channels)
-			for c := 0; c < int(channels); c++ {
-				left := pixels[idx-int(channels)+c]
-				above := pixels[idx-stride+c]
-				pixels[idx+c] += byte((int(left) + int(above)) >> 1)
+
+	case 3:
+		row0 := pixels[:stride]
+		b, g, r := row0[0], row0[1], row0[2]
+		for i := 3; i < stride; i += 3 {
+			b += row0[i+0]
+			g += row0[i+1]
+			r += row0[i+2]
+			row0[i+0], row0[i+1], row0[i+2] = b, g, r
+		}
+		for y := 1; y < h; y++ {
+			rowOff := y * stride
+			prev := pixels[rowOff-stride : rowOff]
+			cur := pixels[rowOff : rowOff+stride]
+			_ = prev[stride-1]
+			_ = cur[stride-1]
+
+			b = cur[0] + prev[0]
+			g = cur[1] + prev[1]
+			r = cur[2] + prev[2]
+			cur[0], cur[1], cur[2] = b, g, r
+
+			for i := 3; i < stride; i += 3 {
+				b = cur[i+0] + byte((uint32(b)+uint32(prev[i+0]))>>1)
+				g = cur[i+1] + byte((uint32(g)+uint32(prev[i+1]))>>1)
+				r = cur[i+2] + byte((uint32(r)+uint32(prev[i+2]))>>1)
+				cur[i+0], cur[i+1], cur[i+2] = b, g, r
+			}
+		}
+
+	default:
+		for x := 1; x < w; x++ {
+			idx := x * ch
+			for c := 0; c < ch; c++ {
+				pixels[idx+c] += pixels[idx-ch+c]
+			}
+		}
+		for y := 1; y < h; y++ {
+			rowOff := y * stride
+			for c := 0; c < ch; c++ {
+				pixels[rowOff+c] += pixels[rowOff-stride+c]
+			}
+			for x := 1; x < w; x++ {
+				idx := rowOff + x*ch
+				for c := 0; c < ch; c++ {
+					left := pixels[idx-ch+c]
+					above := pixels[idx-stride+c]
+					pixels[idx+c] += byte((int(left) + int(above)) >> 1)
+				}
 			}
 		}
 	}
 }
 
 func unpackPixels(packed []byte, width, height, channels uint32) *RasterImage {
-	img := &RasterImage{
-		Width:  width,
-		Height: height,
-		Pixels: make([]uint8, width*height*4),
-	}
-	for i := range img.Pixels {
-		img.Pixels[i] = 0xFF
-	}
+	pixelCount := int(width) * int(height)
 
-	src := 0
-	for pixel := uint32(0); pixel < width*height; pixel++ {
-		dst := pixel * 4
-		switch channels {
-		case 1:
-			img.Pixels[dst+0] = packed[src]
-			img.Pixels[dst+1] = packed[src]
-			img.Pixels[dst+2] = packed[src]
-			src++
-		case 2:
-			img.Pixels[dst+0] = packed[src+0]
-			img.Pixels[dst+1] = packed[src+1]
-			img.Pixels[dst+2] = 0
-			src += 2
-		case 3:
-			img.Pixels[dst+0] = packed[src+0]
-			img.Pixels[dst+1] = packed[src+1]
-			img.Pixels[dst+2] = packed[src+2]
-			src += 3
-		case 4:
-			img.Pixels[dst+0] = packed[src+0]
-			img.Pixels[dst+1] = packed[src+1]
-			img.Pixels[dst+2] = packed[src+2]
-			img.Pixels[dst+3] = packed[src+3]
-			src += 4
-		}
-	}
-
+	// Fast path: 4-channel BGRA32 needs no allocation or copy.
 	if channels == 4 {
-		img.HasAlpha = false
-		for i := 3; i < len(img.Pixels); i += 4 {
-			if img.Pixels[i] != 0xFF {
-				img.HasAlpha = true
+		hasAlpha := false
+		for i := 3; i < len(packed); i += 4 {
+			if packed[i] != 0xFF {
+				hasAlpha = true
 				break
 			}
 		}
+		return &RasterImage{
+			Width:    width,
+			Height:   height,
+			HasAlpha: hasAlpha,
+			Pixels:   packed,
+		}
 	}
-	return img
+
+	pixels := make([]uint8, pixelCount*4)
+	if pixelCount > 0 {
+		_ = pixels[pixelCount*4-1]
+		switch channels {
+		case 3:
+			_ = packed[pixelCount*3-1]
+			src := 0
+			for dst := 0; dst < pixelCount*4; dst += 4 {
+				pixels[dst+0] = packed[src+0]
+				pixels[dst+1] = packed[src+1]
+				pixels[dst+2] = packed[src+2]
+				pixels[dst+3] = 0xFF
+				src += 3
+			}
+		case 2:
+			_ = packed[pixelCount*2-1]
+			src := 0
+			for dst := 0; dst < pixelCount*4; dst += 4 {
+				pixels[dst+0] = packed[src+0]
+				pixels[dst+1] = packed[src+1]
+				pixels[dst+2] = 0
+				pixels[dst+3] = 0xFF
+				src += 2
+			}
+		case 1:
+			_ = packed[pixelCount-1]
+			for i := 0; i < pixelCount; i++ {
+				v := packed[i]
+				dst := i * 4
+				pixels[dst+0] = v
+				pixels[dst+1] = v
+				pixels[dst+2] = v
+				pixels[dst+3] = 0xFF
+			}
+		}
+	}
+
+	return &RasterImage{
+		Width:    width,
+		Height:   height,
+		HasAlpha: false,
+		Pixels:   pixels,
+	}
 }
 
 func decodeV1(hdr *cbgHeader, decrypted, compressed []byte) (*RasterImage, error) {
@@ -390,7 +997,11 @@ func decodeV1(hdr *cbgHeader, decrypted, compressed []byte) (*RasterImage, error
 		return nil, fmt.Errorf("cbg v1: failed to build huffman tree")
 	}
 
-	rleData, err := huffmanDecode(compressed, int(hdr.IntermediateLength), tree)
+	rleSize := int(hdr.IntermediateLength)
+	rleBuf := getRleScratch(rleSize)
+	defer putRleScratch(rleBuf)
+
+	rleData, err := huffmanDecodeInto(compressed, rleSize, tree, rleBuf)
 	if err != nil {
 		return nil, fmt.Errorf("cbg v1: huffman decode failed: %w", err)
 	}
@@ -427,6 +1038,7 @@ var kBlockFillOrder = [64]uint8{
 
 type huffmanTreeV2 struct {
 	nodes []huffmanNodeV2
+	lut   [huffLutSize]uint32
 }
 
 type huffmanNodeV2 struct {
@@ -493,20 +1105,98 @@ func newHuffmanTreeV2(weights []uint32) *huffmanTreeV2 {
 			break
 		}
 	}
+
+	// Build read-only fast lookup table over the finished tree.
+	rootIdx := len(tree.nodes) - 1
+	var fillLut func(nodeIdx int, code uint32, depth int)
+	fillLut = func(nodeIdx int, code uint32, depth int) {
+		if nodeIdx < 0 {
+			shift := huffLutBits - depth
+			start := int(code << shift)
+			end := start + (1 << shift)
+			for i := start; i < end; i++ {
+				tree.lut[i] = huffLutInvalid
+			}
+			return
+		}
+		node := &tree.nodes[nodeIdx]
+		if !node.isParent {
+			shift := huffLutBits - depth
+			start := int(code << shift)
+			end := start + (1 << shift)
+			entry := (uint32(depth) << 16) | uint32(nodeIdx)
+			for i := start; i < end; i++ {
+				tree.lut[i] = entry
+			}
+			return
+		}
+		if depth == huffLutBits {
+			tree.lut[code] = huffLutContinue | uint32(nodeIdx)
+			return
+		}
+		fillLut(node.left, code<<1, depth+1)
+		fillLut(node.right, (code<<1)|1, depth+1)
+	}
+	fillLut(rootIdx, 0, 0)
+
 	return tree
 }
 
+var (
+	ycbcrF32    [256]float32
+	ycbcrCrMulR [256]float32
+	ycbcrCbMulG [256]float32
+	ycbcrCrMulG [256]float32
+	ycbcrCbMulB [256]float32
+)
+
+func init() {
+	for i := 0; i < 256; i++ {
+		f := float32(i)
+		ycbcrF32[i] = f
+		ycbcrCrMulR[i] = 1.402 * f
+		ycbcrCbMulG[i] = 0.34414 * f
+		ycbcrCrMulG[i] = 0.71414 * f
+		ycbcrCbMulB[i] = 1.772 * f
+	}
+}
+
 func (t *huffmanTreeV2) decodeToken(reader *msbBitReader) (int, error) {
-	idx := len(t.nodes) - 1
-	for t.nodes[idx].isParent {
+	if reader.bits < huffLutBits {
+		reader.refill()
+	}
+	entry := t.lut[reader.buf>>(wordBits-huffLutBits)]
+	if entry < huffLutContinue {
+		codeLen := int(entry >> 16)
+		if reader.bits < codeLen {
+			return 0, binutil.ErrUnexpectedEOF
+		}
+		reader.buf <<= uint(codeLen)
+		reader.bits -= codeLen
+		return int(entry & 0xFFFF), nil
+	}
+
+	var idx int
+	if entry == huffLutInvalid {
+		idx = len(t.nodes) - 1
+	} else {
+		if reader.bits < huffLutBits {
+			return 0, binutil.ErrUnexpectedEOF
+		}
+		reader.buf <<= huffLutBits
+		reader.bits -= huffLutBits
+		idx = int(entry & 0x7FFFFFFF)
+	}
+	nodes := t.nodes
+	for nodes[idx].isParent {
 		bit, err := reader.readBit()
 		if err != nil {
 			return 0, err
 		}
 		if bit == 0 {
-			idx = t.nodes[idx].left
+			idx = nodes[idx].left
 		} else {
-			idx = t.nodes[idx].right
+			idx = nodes[idx].right
 		}
 		if idx < 0 {
 			return 0, fmt.Errorf("cbg v2: invalid huffman tree node")
@@ -517,15 +1207,17 @@ func (t *huffmanTreeV2) decodeToken(reader *msbBitReader) (int, error) {
 
 func readWeightTableV2(data []byte, pos *int, count int) ([]uint32, error) {
 	weights := make([]uint32, count)
+	p := *pos
+	n := len(data)
 	for i := 0; i < count; i++ {
 		var val uint32
 		var shift uint32
 		for {
-			if *pos >= len(data) {
+			if p >= n {
 				return nil, fmt.Errorf("cbg v2: unexpected end of weight table")
 			}
-			b := data[*pos]
-			*pos++
+			b := data[p]
+			p++
 			val |= uint32(b&0x7F) << shift
 			if (b & 0x80) == 0 {
 				break
@@ -537,6 +1229,7 @@ func readWeightTableV2(data []byte, pos *int, count int) ([]uint32, error) {
 		}
 		weights[i] = val
 	}
+	*pos = p
 	return weights, nil
 }
 
@@ -564,30 +1257,44 @@ func floatToByte(f float32) uint8 {
 	return uint8(f)
 }
 
-func decodeDCT(channel int, data []int16, src int, dct [2][64]float32, ycbcr *[64][3]int16, tmp *[8][8]float32) {
+func decodeDCT(channel int, data []int16, src int, dct *[2][64]float32, ycbcr *[64][3]int16, tmp *[8][8]float32) {
 	d := 0
 	if channel > 0 {
 		d = 1
 	}
+	dt := &dct[d]
+	blk := data[src : src+64]
+	_ = blk[63]
+
 	for i := 0; i < 8; i++ {
-		if data[src+8+i] == 0 && data[src+16+i] == 0 && data[src+24+i] == 0 &&
-			data[src+32+i] == 0 && data[src+40+i] == 0 && data[src+48+i] == 0 &&
-			data[src+56+i] == 0 {
-			t := float32(data[src+i]) * dct[d][i]
-			for j := 0; j < 8; j++ {
-				tmp[j][i] = t
-			}
+		b1 := blk[8+i]
+		b2 := blk[16+i]
+		b3 := blk[24+i]
+		b4 := blk[32+i]
+		b5 := blk[40+i]
+		b6 := blk[48+i]
+		b7 := blk[56+i]
+		if (b1 | b2 | b3 | b4 | b5 | b6 | b7) == 0 {
+			t := float32(blk[i]) * dt[i]
+			tmp[0][i] = t
+			tmp[1][i] = t
+			tmp[2][i] = t
+			tmp[3][i] = t
+			tmp[4][i] = t
+			tmp[5][i] = t
+			tmp[6][i] = t
+			tmp[7][i] = t
 			continue
 		}
 
-		v1 := float32(data[src+i]) * dct[d][i]
-		v2 := float32(data[src+8+i]) * dct[d][8+i]
-		v3 := float32(data[src+16+i]) * dct[d][16+i]
-		v4 := float32(data[src+24+i]) * dct[d][24+i]
-		v5 := float32(data[src+32+i]) * dct[d][32+i]
-		v6 := float32(data[src+40+i]) * dct[d][40+i]
-		v7 := float32(data[src+48+i]) * dct[d][48+i]
-		v8 := float32(data[src+56+i]) * dct[d][56+i]
+		v1 := float32(blk[i]) * dt[i]
+		v2 := float32(b1) * dt[8+i]
+		v3 := float32(b2) * dt[16+i]
+		v4 := float32(b3) * dt[24+i]
+		v5 := float32(b4) * dt[32+i]
+		v6 := float32(b5) * dt[40+i]
+		v7 := float32(b6) * dt[48+i]
+		v8 := float32(b7) * dt[56+i]
 
 		v10 := v1 + v5
 		v11 := v1 - v5
@@ -623,14 +1330,15 @@ func decodeDCT(channel int, data []int16, src int, dct [2][64]float32, ycbcr *[6
 
 	dst := 0
 	for i := 0; i < 8; i++ {
-		v10 := tmp[i][0] + tmp[i][4]
-		v11 := tmp[i][0] - tmp[i][4]
-		v12 := tmp[i][2] + tmp[i][6]
-		v13 := (tmp[i][2]-tmp[i][6])*1.414213562 - v12
-		v14 := tmp[i][1] + tmp[i][7]
-		v15 := tmp[i][1] - tmp[i][7]
-		v16 := tmp[i][5] + tmp[i][3]
-		v17 := tmp[i][5] - tmp[i][3]
+		row := &tmp[i]
+		v10 := row[0] + row[4]
+		v11 := row[0] - row[4]
+		v12 := row[2] + row[6]
+		v13 := (row[2]-row[6])*1.414213562 - v12
+		v14 := row[1] + row[7]
+		v15 := row[1] - row[7]
+		v16 := row[5] + row[3]
+		v17 := row[5] - row[3]
 
 		v1 := v10 + v12
 		v7 := v10 - v12
@@ -645,27 +1353,20 @@ func decodeDCT(channel int, data []int16, src int, dct [2][64]float32, ycbcr *[6
 		v4 := v11_ - v6
 		v2 := v10_ - v4
 
-		ycbcr[dst][channel] = floatToShort(v1 + v8)
-		dst++
-		ycbcr[dst][channel] = floatToShort(v3 + v6)
-		dst++
-		ycbcr[dst][channel] = floatToShort(v5 + v4)
-		dst++
-		ycbcr[dst][channel] = floatToShort(v7 + v2)
-		dst++
-		ycbcr[dst][channel] = floatToShort(v7 - v2)
-		dst++
-		ycbcr[dst][channel] = floatToShort(v5 - v4)
-		dst++
-		ycbcr[dst][channel] = floatToShort(v3 - v6)
-		dst++
-		ycbcr[dst][channel] = floatToShort(v1 - v8)
-		dst++
+		ycbcr[dst+0][channel] = floatToShort(v1 + v8)
+		ycbcr[dst+1][channel] = floatToShort(v3 + v6)
+		ycbcr[dst+2][channel] = floatToShort(v5 + v4)
+		ycbcr[dst+3][channel] = floatToShort(v7 + v2)
+		ycbcr[dst+4][channel] = floatToShort(v7 - v2)
+		ycbcr[dst+5][channel] = floatToShort(v5 - v4)
+		ycbcr[dst+6][channel] = floatToShort(v3 - v6)
+		ycbcr[dst+7][channel] = floatToShort(v1 - v8)
+		dst += 8
 	}
 }
 
 func decodeRGBBlocks(blockData []byte, blockSize int, tree1, tree2 *huffmanTreeV2,
-	dct [2][64]float32, width int, output []uint8, dstOffset int) error {
+	dct *[2][64]float32, width int, output []uint8, dstOffset int, colorDataBuf *[]int16) error {
 	if blockSize <= 0 {
 		return nil
 	}
@@ -687,13 +1388,21 @@ func decodeRGBBlocks(blockData []byte, blockSize int, tree1, tree2 *huffmanTreeV
 		return nil
 	}
 
-	colorData := make([]int16, blockCountVal)
+	var colorData []int16
+	if uint32(cap(*colorDataBuf)) >= blockCountVal {
+		colorData = (*colorDataBuf)[:blockCountVal]
+		clear(colorData)
+	} else {
+		colorData = make([]int16, blockCountVal)
+		*colorDataBuf = colorData
+	}
+
 	bits := newMsbBitReader(blockData[pos:blockSize])
 
 	// Decode DC coefficients.
 	acc := 0
 	for i := uint32(0); i < blockCountVal; i += 64 {
-		count, err := tree1.decodeToken(bits)
+		count, err := tree1.decodeToken(&bits)
 		if err != nil {
 			return fmt.Errorf("cbg v2: DC decode failed: %w", err)
 		}
@@ -711,15 +1420,13 @@ func decodeRGBBlocks(blockData []byte, blockSize int, tree1, tree2 *huffmanTreeV
 	}
 
 	// Align to byte boundary.
-	if bits.cacheBitsVal()&7 != 0 {
-		bits.readBits(bits.cacheBitsVal() & 7)
-	}
+	bits.alignByte()
 
 	// Decode AC coefficients.
 	for i := uint32(0); i < blockCountVal; i += 64 {
 		index := 1
 		for index < 64 {
-			code, err := tree2.decodeToken(bits)
+			code, err := tree2.decodeToken(&bits)
 			if err != nil {
 				return fmt.Errorf("cbg v2: AC decode failed: %w", err)
 			}
@@ -748,29 +1455,37 @@ func decodeRGBBlocks(blockData []byte, blockSize int, tree1, tree2 *huffmanTreeV
 	}
 
 	blockCountX := width / 8
+	rowStride := width * 4
 	blkDst := dstOffset
 	var ycbcr [64][3]int16
 	var tmp [8][8]float32
 	for bx := 0; bx < blockCountX; bx++ {
 		src := bx * 64
-		for ch := 0; ch < 3; ch++ {
-			decodeDCT(ch, colorData, src, dct, &ycbcr, &tmp)
-			src += width * 8
-		}
-		for j := 0; j < 64; j++ {
-			cy := float32(ycbcr[j][0])
-			cb := float32(ycbcr[j][1])
-			cr := float32(ycbcr[j][2])
-			r := cy + 1.402*cr - 178.956
-			g := cy - 0.34414*cb - 0.71414*cr + 135.95984
-			b := cy + 1.772*cb - 226.316
-			y := j >> 3
-			x := j & 7
-			p := blkDst + (y*width+x)*4
-			output[p+0] = floatToByte(b)
-			output[p+1] = floatToByte(g)
-			output[p+2] = floatToByte(r)
-			output[p+3] = 0xFF
+		decodeDCT(0, colorData, src, dct, &ycbcr, &tmp)
+		src += width * 8
+		decodeDCT(1, colorData, src, dct, &ycbcr, &tmp)
+		src += width * 8
+		decodeDCT(2, colorData, src, dct, &ycbcr, &tmp)
+
+		rowBase := blkDst
+		j := 0
+		for y := 0; y < 8; y++ {
+			row := output[rowBase : rowBase+32]
+			_ = row[31]
+			for x := 0; x < 32; x += 4 {
+				cy := ycbcrF32[uint8(ycbcr[j][0])]
+				cb := uint8(ycbcr[j][1])
+				cr := uint8(ycbcr[j][2])
+				j++
+				r := cy + ycbcrCrMulR[cr] - 178.956
+				g := cy - ycbcrCbMulG[cb] - ycbcrCrMulG[cr] + 135.95984
+				b := cy + ycbcrCbMulB[cb] - 226.316
+				row[x+0] = floatToByte(b)
+				row[x+1] = floatToByte(g)
+				row[x+2] = floatToByte(r)
+				row[x+3] = 0xFF
+			}
+			rowBase += rowStride
 		}
 		blkDst += 32
 	}
@@ -887,27 +1602,28 @@ func decodeV2(hdr *cbgHeader, decrypted, stream []byte) (*RasterImage, error) {
 	blockTotalSize := len(stream) - pos
 	padSkip := ((paddedW >> 3) + 7) >> 3
 
+	stripBytes := paddedW * 8 * 4
 	output := make([]uint8, paddedW*paddedH*4)
-	for i := range output {
-		output[i] = 0xFF
-	}
+	colorDataBuf := make([]int16, paddedW*8*3)
 
 	for i := 0; i < yBlocks; i++ {
+		dst := i * stripBytes
 		blockOffset := int(offsets[i]) + padSkip
 		nextOffset := blockTotalSize
 		if i+1 < yBlocks {
 			nextOffset = int(offsets[i+1])
 		}
 		if blockOffset < 0 || blockOffset >= blockTotalSize {
+			fillFF(output[dst : dst+stripBytes])
 			continue
 		}
 		blkLen := nextOffset - blockOffset
 		if blkLen <= 0 {
+			fillFF(output[dst : dst+stripBytes])
 			continue
 		}
-		dst := i * paddedW * 8 * 4
 		if err := decodeRGBBlocks(blockBase[blockOffset:blockOffset+blkLen], blkLen,
-			tree1, tree2, dct, paddedW, output, dst); err != nil {
+			tree1, tree2, &dct, paddedW, output, dst, &colorDataBuf); err != nil {
 			return nil, err
 		}
 	}
@@ -927,20 +1643,31 @@ func decodeV2(hdr *cbgHeader, decrypted, stream []byte) (*RasterImage, error) {
 		}
 	}
 
+	if paddedW == width && paddedH == height {
+		return &RasterImage{
+			Width:    uint32(width),
+			Height:   uint32(height),
+			HasAlpha: hasAlpha,
+			Pixels:   output,
+		}, nil
+	}
+
 	img := &RasterImage{
 		Width:    uint32(width),
 		Height:   uint32(height),
 		HasAlpha: hasAlpha,
 		Pixels:   make([]uint8, width*height*4),
 	}
-	if paddedW == width && paddedH == height {
-		copy(img.Pixels, output)
-	} else {
-		for y := 0; y < height; y++ {
-			srcRow := y * paddedW * 4
-			dstRow := y * width * 4
-			copy(img.Pixels[dstRow:dstRow+width*4], output[srcRow:srcRow+width*4])
-		}
+	for y := 0; y < height; y++ {
+		srcRow := y * paddedW * 4
+		dstRow := y * width * 4
+		copy(img.Pixels[dstRow:dstRow+width*4], output[srcRow:srcRow+width*4])
 	}
 	return img, nil
+}
+
+func fillFF(b []uint8) {
+	for i := range b {
+		b[i] = 0xFF
+	}
 }

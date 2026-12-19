@@ -2,10 +2,14 @@ package dsc
 
 import (
 	"bytes"
+	"fmt"
 	"image"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"golang.org/x/text/encoding/japanese"
+	"golang.org/x/text/transform"
 )
 
 func TestDscDecompressCompressRoundTrip(t *testing.T) {
@@ -252,6 +256,49 @@ func TestHexEscapeRoundTrip(t *testing.T) {
 	}
 	if !bytes.Equal(encoded, b) {
 		t.Fatalf("hex escape round-trip mismatch: %v vs %v", encoded, b)
+	}
+}
+
+func TestDecodeScriptBytesMatchesReference(t *testing.T) {
+	dec := japanese.ShiftJIS.NewDecoder()
+	// Check every single byte value 0..255 individually.
+	for c := 0; c < 256; c++ {
+		b := []byte{byte(c)}
+		got, err := DecodeScriptBytes(b, 932)
+		if err != nil {
+			t.Fatalf("byte 0x%02X: %v", c, err)
+		}
+		var want string
+		if isDBCSLeadByte(byte(c)) || !isSingleByteValid(byte(c)) {
+			want = fmt.Sprintf("&#%04X", c)
+		} else {
+			dec.Reset()
+			dst, _, derr := transform.Bytes(dec, b)
+			if derr == nil && len(dst) > 0 {
+				want = string(dst)
+			} else {
+				want = fmt.Sprintf("&#%04X", c)
+			}
+		}
+		if got != want {
+			t.Fatalf("byte 0x%02X mismatch: got %q, want %q", c, got, want)
+		}
+	}
+
+	// Mixed ASCII + Japanese + half-width katakana + invalid bytes + trailing lead byte.
+	jp, err := EncodeScriptText("佐伯ABCｱｲｳ", 932)
+	if err != nil {
+		t.Fatalf("EncodeScriptText: %v", err)
+	}
+	mixed := append([]byte{}, jp...)
+	mixed = append(mixed, 0xFF, '!', 0x81) // invalid 0xFF, valid '!', lone lead byte 0x81
+	got, err := DecodeScriptBytes(mixed, 932)
+	if err != nil {
+		t.Fatalf("DecodeScriptBytes mixed: %v", err)
+	}
+	want := "佐伯ABCｱｲｳ&#00FF!&#0081"
+	if got != want {
+		t.Fatalf("mixed mismatch: got %q, want %q", got, want)
 	}
 }
 

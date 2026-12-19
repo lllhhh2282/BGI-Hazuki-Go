@@ -7,7 +7,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var version = "0.1.0"
+var version = "0.2.0"
 
 // rootCmd is the entry point for all hazuki subcommands.
 var rootCmd = &cobra.Command{

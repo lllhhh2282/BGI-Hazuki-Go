@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -92,6 +93,78 @@ func TestExtractArcArchive(t *testing.T) {
 		if !bytes.Equal(got, p) {
 			t.Fatalf("extracted %d mismatch: %q vs %q", i, got, p)
 		}
+	}
+}
+
+func TestOpenArchiveConcurrentReadsAndLongV2Name(t *testing.T) {
+	tmp := t.TempDir()
+	arcPath := filepath.Join(tmp, "concurrent.arc")
+
+	longName := "subdir/very_long_filename_over_16_chars.bin"
+	entries := []Entry{
+		{RelativePath: longName, Offset: 0, Size: 1024},
+		{RelativePath: "second.dat", Offset: 1024, Size: 2048},
+	}
+	p0 := bytes.Repeat([]byte{0xAB}, 1024)
+	p1 := bytes.Repeat([]byte{0xCD}, 2048)
+
+	var buf bytes.Buffer
+	buf.Write(magicV2)
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(len(entries)))
+	for _, e := range entries {
+		name := make([]byte, 96)
+		copy(name, e.RelativePath)
+		buf.Write(name)
+		_ = binary.Write(&buf, binary.LittleEndian, e.Offset)
+		_ = binary.Write(&buf, binary.LittleEndian, e.Size)
+		buf.Write(make([]byte, 24))
+	}
+	buf.Write(p0)
+	buf.Write(p1)
+	if err := os.WriteFile(arcPath, buf.Bytes(), 0o644); err != nil {
+		t.Fatalf("write arc: %v", err)
+	}
+
+	a, err := OpenArchive(arcPath)
+	if err != nil {
+		t.Fatalf("OpenArchive: %v", err)
+	}
+	defer a.Close()
+
+	if a.Info().Entries[0].RelativePath != filepath.FromSlash(longName) {
+		t.Fatalf("long v2 name truncated: got %q", a.Info().Entries[0].RelativePath)
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 16)
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			var reuse []byte
+			for iter := 0; iter < 10; iter++ {
+				idx := (id + iter) % 2
+				var err error
+				reuse, err = a.ReadEntryInto(a.Info().Entries[idx], reuse)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				want := p0
+				if idx == 1 {
+					want = p1
+				}
+				if !bytes.Equal(reuse, want) {
+					errCh <- os.ErrInvalid
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent ReadEntryInto failed: %v", err)
 	}
 }
 

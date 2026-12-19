@@ -55,3 +55,34 @@ func TestBseChecksumFailure(t *testing.T) {
 		t.Fatal("DecryptBse should fail when checksum does not match")
 	}
 }
+
+func TestDecryptBseInPlace(t *testing.T) {
+	inner := make([]byte, 200)
+	for i := range inner {
+		inner[i] = byte((i * 7) & 0xFF)
+	}
+	wrapped, err := EncryptBse(inner, 0xCAFEBABE)
+	if err != nil {
+		t.Fatalf("EncryptBse failed: %v", err)
+	}
+
+	// Corrupt copy: DecryptBseInPlace must fail and leave input unmodified.
+	corrupt := append([]byte(nil), wrapped...)
+	corrupt[headerSize+10] ^= 0x55
+	before := append([]byte(nil), corrupt...)
+	if _, err := DecryptBseInPlace(corrupt); err == nil {
+		t.Fatal("expected checksum failure on corrupt input")
+	}
+	if !bytes.Equal(corrupt, before) {
+		t.Fatal("DecryptBseInPlace mutated buffer on checksum failure")
+	}
+
+	// Valid input: decrypts in place and matches inner.
+	got, err := DecryptBseInPlace(wrapped)
+	if err != nil {
+		t.Fatalf("DecryptBseInPlace failed: %v", err)
+	}
+	if !bytes.Equal(got, inner) {
+		t.Fatal("DecryptBseInPlace payload mismatch")
+	}
+}

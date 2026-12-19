@@ -1,8 +1,9 @@
 package dsc
 
 import (
-	"fmt"
 	"sort"
+
+	"golang.org/x/text/transform"
 )
 
 // ExtractedEntryInfo accumulates classification results while scanning code.
@@ -33,16 +34,28 @@ func checkFunction(code []byte, pos uint32, functionID uint32, relativeOffset in
 
 // ClassifyStringReference determines the role of a string pointer at code offset pos.
 func ClassifyStringReference(code []byte, pos uint32, config ScriptConfig, textSlots map[uint32]TextSlot, decodeCodepage uint32) (TextKind, string, error) {
+	enc, err := getEncoding(decodeCodepage)
+	if err != nil {
+		return Other, "OTHER", err
+	}
+	var scratch [256]byte
+	buf := scratch[:]
+	kind, comment := classifyStringReferenceFast(code, pos, config, textSlots, enc.NewDecoder(), &buf, nil)
+	return kind, comment, nil
+}
+
+func classifyStringReferenceFast(code []byte, pos uint32, config ScriptConfig, textSlots map[uint32]TextSlot,
+	dec transform.Transformer, scratch *[]byte, nameCache map[uint32]string) (TextKind, string) {
 	opcode := readU32LE(code, int(pos)-4)
 	if opcode == config.FileType {
-		return File, "FILE", nil
+		return File, "FILE"
 	}
 	if opcode != config.StringType {
-		return Other, "OTHER", nil
+		return Other, "OTHER"
 	}
 
 	if checkFunction(code, pos, config.TextFunction, config.NamePos) {
-		return Name, "NAME", nil
+		return Name, "NAME"
 	}
 	if checkFunction(code, pos, config.TextFunction, config.TextPos) {
 		comment := "TEXT"
@@ -52,53 +65,65 @@ func ClassifyStringReference(code []byte, pos uint32, config ScriptConfig, textS
 			nameDword := readU32LE(code, int(namePointerPos))
 			if nameDword != 0 {
 				nameOffset := nameDword - uint32(len(code))
+				if nameCache != nil {
+					if cached, ok := nameCache[nameOffset]; ok {
+						return Text, cached
+					}
+				}
 				if slot, ok := textSlots[nameOffset]; ok {
-					nameText, err := DecodeScriptBytes(slot.Bytes, decodeCodepage)
-					if err == nil {
-						comment += " 【" + nameText + "】"
+					nameText := decodeScriptBytesWithDecoder(slot.Bytes, dec, scratch)
+					comment = "TEXT 【" + nameText + "】"
+					if nameCache != nil {
+						nameCache[nameOffset] = comment
 					}
 				}
 			}
 		}
-		return Text, comment, nil
+		return Text, comment
 	}
 	if checkFunction(code, pos, config.RubyFunction, config.RubyKanjiPos) {
-		return RubyKanji, "TEXT RUBY KANJI", nil
+		return RubyKanji, "TEXT RUBY KANJI"
 	}
 	if checkFunction(code, pos, config.RubyFunction, config.RubyFuriganaPos) {
-		return RubyFurigana, "TEXT RUBY FURIGANA", nil
+		return RubyFurigana, "TEXT RUBY FURIGANA"
 	}
 	if checkFunction(code, pos, config.BacklogFunction, config.BacklogPos) {
-		return Backlog, "TEXT BACKLOG", nil
+		return Backlog, "TEXT BACKLOG"
 	}
-	return Other, "OTHER", nil
+	return Other, "OTHER"
 }
 
 func extractEntries(layout *ScriptLayout, decodeCodepage uint32) ([]TextEntry, error) {
-	textSlotMap := toTextSlotMap(layout.TextSlots)
-	infoByOffset := make(map[uint32]*extractedEntryInfo)
+	enc, err := getEncoding(decodeCodepage)
+	if err != nil {
+		return nil, err
+	}
+	dec := enc.NewDecoder()
+	scratch := make([]byte, 512)
+	nameCache := make(map[uint32]string, 32)
 
-	for pos := uint32(4); pos+4 <= uint32(len(layout.CodeBytes)); pos += 4 {
-		value := readU32LE(layout.CodeBytes, int(pos))
-		if value < uint32(len(layout.CodeBytes)) {
+	textSlotMap := toTextSlotMap(layout.TextSlots)
+	infoByOffset := make(map[uint32]*extractedEntryInfo, len(layout.TextSlots))
+	codeBytes := layout.CodeBytes
+	codeLen := uint32(len(codeBytes))
+
+	for pos := uint32(4); pos+4 <= codeLen; pos += 4 {
+		value := readU32LE(codeBytes, int(pos))
+		if value < codeLen {
 			continue
 		}
-		textOffset := value - uint32(len(layout.CodeBytes))
+		textOffset := value - codeLen
 		if _, ok := textSlotMap[textOffset]; !ok {
 			continue
 		}
 
-		kind, comment, err := ClassifyStringReference(layout.CodeBytes, pos, layout.Config, textSlotMap, decodeCodepage)
-		if err != nil {
-			return nil, err
-		}
+		kind, comment := classifyStringReferenceFast(codeBytes, pos, layout.Config, textSlotMap, dec, &scratch, nameCache)
 
 		info, exists := infoByOffset[textOffset]
 		if !exists {
-			info = &extractedEntryInfo{}
+			info = &extractedEntryInfo{kind: kind, comment: comment}
 			infoByOffset[textOffset] = info
-		}
-		if info.comment == "" || kindRank(kind) > kindRank(info.kind) {
+		} else if info.comment == "" || kindRank(kind) > kindRank(info.kind) {
 			info.kind = kind
 			info.comment = comment
 		}
@@ -116,17 +141,14 @@ func extractEntries(layout *ScriptLayout, decodeCodepage uint32) ([]TextEntry, e
 	for _, offset := range offsets {
 		info := infoByOffset[offset]
 		slot := textSlotMap[offset]
-		originalText, err := DecodeScriptBytes(slot.Bytes, decodeCodepage)
-		if err != nil {
-			return nil, fmt.Errorf("decode text at offset %08X: %w", offset, err)
-		}
+		originalText := decodeScriptBytesWithDecoder(slot.Bytes, dec, &scratch)
 		entries = append(entries, TextEntry{
 			Index:         index,
 			TextOffset:    offset,
 			Kind:          info.kind,
 			Comment:       info.comment,
-			CodeOffsets:   append([]uint32(nil), info.codeOffsets...),
-			OriginalBytes: append([]byte(nil), slot.Bytes...),
+			CodeOffsets:   info.codeOffsets,
+			OriginalBytes: slot.Bytes,
 			OriginalText:  originalText,
 		})
 		index++

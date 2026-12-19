@@ -6,6 +6,7 @@
 package bse
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -28,31 +29,22 @@ var (
 
 // IsBseContainer reports whether data starts with the BSE 1.0 signature.
 func IsBseContainer(data []byte) bool {
-	return len(data) >= minSize && string(data[:magicSize]) == string(magic)
+	return len(data) >= minSize && bytes.Equal(data[:magicSize], magic)
 }
 
-// DecryptBse decrypts a BSE 1.0 container in memory and returns the inner
-// payload with the 16-byte BSE header removed. The caller should treat the
-// returned bytes as the underlying CBG, DSC, or other asset file.
-func DecryptBse(data []byte) ([]byte, error) {
-	if !IsBseContainer(data) {
-		return nil, ErrNotBse
-	}
-
-	// Copy the encrypted region so the original slice is not modified on failure.
-	inner := make([]byte, len(data)-headerSize)
-	copy(inner, data[headerSize:])
+// decryptBseBlock decrypts the 64-byte BSE payload block from src into dst and
+// validates the header checksums.
+func decryptBseBlock(hdr, src, dst []byte) error {
+	copy(dst[:encryptedSize], src[:encryptedSize])
 
 	// Parse the BSE header fields (little-endian).
-	// data[8:10] is a uint16 usually equal to 0x0100.
-	_ = binary.LittleEndian.Uint16(data[8:10])
-	sumCheck := data[10]
-	xorCheck := data[11]
-	seed := binary.LittleEndian.Uint32(data[12:16])
+	// hdr[8:10] is a uint16 usually equal to 0x0100.
+	_ = binary.LittleEndian.Uint16(hdr[8:10])
+	sumCheck := hdr[10]
+	xorCheck := hdr[11]
+	seed := binary.LittleEndian.Uint32(hdr[12:16])
 
-	decrypted := inner[:encryptedSize]
 	flags := [encryptedSize]bool{}
-
 	for counter := 0; counter < encryptedSize; counter++ {
 		r := bseRand(&seed)
 		i := r & 0x3F
@@ -67,26 +59,62 @@ func DecryptBse(data []byte) ([]byte, error) {
 		k := bseRand(&seed)
 		r = bseRand(&seed)
 
-		plain := (uint32(decrypted[target]) - r) & 0xFF
+		plain := (uint32(dst[target]) - r) & 0xFF
 		if k&1 != 0 {
-			decrypted[target] = bits.RotateLeft8(uint8(plain), int(s))
+			dst[target] = bits.RotateLeft8(uint8(plain), int(s))
 		} else {
-			decrypted[target] = bits.RotateLeft8(uint8(plain), -int(s))
+			dst[target] = bits.RotateLeft8(uint8(plain), -int(s))
 		}
 		flags[i] = true
 	}
 
 	var sumData, xorData uint8
-	for _, b := range decrypted {
+	for _, b := range dst[:encryptedSize] {
 		sumData += b
 		xorData ^= b
 	}
 
 	if sumData != sumCheck || xorData != xorCheck {
-		return nil, fmt.Errorf("%w (sum %02x/%02x, xor %02x/%02x)",
+		return fmt.Errorf("%w (sum %02x/%02x, xor %02x/%02x)",
 			ErrInvalidBse, sumData, sumCheck, xorData, xorCheck)
 	}
+	return nil
+}
 
+// DecryptBse decrypts a BSE 1.0 container in memory and returns the inner
+// payload with the 16-byte BSE header removed. The caller should treat the
+// returned bytes as the underlying CBG, DSC, or other asset file.
+func DecryptBse(data []byte) ([]byte, error) {
+	if !IsBseContainer(data) {
+		return nil, ErrNotBse
+	}
+
+	var decrypted [encryptedSize]byte
+	if err := decryptBseBlock(data[:headerSize], data[headerSize:], decrypted[:]); err != nil {
+		return nil, err
+	}
+
+	inner := make([]byte, len(data)-headerSize)
+	copy(inner[:encryptedSize], decrypted[:])
+	copy(inner[encryptedSize:], data[headerSize+encryptedSize:])
+	return inner, nil
+}
+
+// DecryptBseInPlace decrypts a BSE 1.0 container in place without copying the
+// unencrypted tail of the payload, returning a subslice data[16:] pointing to
+// the inner payload. On checksum mismatch, data is left unmodified.
+func DecryptBseInPlace(data []byte) ([]byte, error) {
+	if !IsBseContainer(data) {
+		return nil, ErrNotBse
+	}
+
+	var decrypted [encryptedSize]byte
+	if err := decryptBseBlock(data[:headerSize], data[headerSize:], decrypted[:]); err != nil {
+		return nil, err
+	}
+
+	inner := data[headerSize:]
+	copy(inner[:encryptedSize], decrypted[:])
 	return inner, nil
 }
 

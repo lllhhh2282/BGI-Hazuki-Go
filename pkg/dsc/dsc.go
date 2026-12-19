@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -74,11 +75,21 @@ var errNotDscScript = errors.New("not a DSC script")
 
 // IsDscScript reports whether path points to a DSC container file.
 func IsDscScript(path string) (bool, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return false, err
 	}
-	return IsDscScriptBytes(data), nil
+	defer f.Close()
+
+	var hdr [16]byte
+	n, err := io.ReadFull(f, hdr[:])
+	if err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return false, nil
+		}
+		return false, err
+	}
+	return IsDscScriptBytes(hdr[:n]), nil
 }
 
 // IsDscScriptBytes reports whether data starts with the DSC magic.
@@ -88,11 +99,21 @@ func IsDscScriptBytes(data []byte) bool {
 
 // IsCompiledScript reports whether path points to a raw compiled script.
 func IsCompiledScript(path string) (bool, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return false, err
 	}
-	return IsCompiledScriptBytes(data), nil
+	defer f.Close()
+
+	var hdr [28]byte
+	n, err := io.ReadFull(f, hdr[:])
+	if err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return false, nil
+		}
+		return false, err
+	}
+	return IsCompiledScriptBytes(hdr[:n]), nil
 }
 
 // IsCompiledScriptBytes reports whether data starts with the compiled script magic.
@@ -203,6 +224,19 @@ func getEncoding(codepage uint32) (encoding.Encoding, error) {
 	}
 }
 
+const hexDigitsUpper = "0123456789ABCDEF"
+
+func writeHexEscape(out *strings.Builder, v uint16) {
+	var esc [6]byte
+	esc[0] = '&'
+	esc[1] = '#'
+	esc[2] = hexDigitsUpper[(v>>12)&0xF]
+	esc[3] = hexDigitsUpper[(v>>8)&0xF]
+	esc[4] = hexDigitsUpper[(v>>4)&0xF]
+	esc[5] = hexDigitsUpper[v&0xF]
+	out.Write(esc[:])
+}
+
 // DecodeScriptBytes decodes script bytes using the given codepage.
 // Unrepresentable bytes are preserved as "&#XXXX" hexadecimal escapes.
 func DecodeScriptBytes(b []byte, codepage uint32) (string, error) {
@@ -210,38 +244,109 @@ func DecodeScriptBytes(b []byte, codepage uint32) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	dec := enc.NewDecoder()
+	var stackBuf [256]byte
+	buf := stackBuf[:]
+	return decodeScriptBytesWithDecoder(b, enc.NewDecoder(), &buf), nil
+}
+
+func decodeScriptBytesWithDecoder(b []byte, dec transform.Transformer, scratch *[]byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+
+	// Fast path: pure ASCII bytes are already valid UTF-8 in CP932/Shift-JIS.
+	allASCII := true
+	for _, c := range b {
+		if c >= 0x80 {
+			allASCII = false
+			break
+		}
+	}
+	if allASCII {
+		return string(b)
+	}
 
 	var out strings.Builder
-	for i := 0; i < len(b); {
-		n := 1
-		if isDBCSLeadByte(b[i]) {
-			if i+1 >= len(b) || !isDBCSTrailByte(b[i+1]) {
-				out.WriteString(fmt.Sprintf("&#%04X", b[i]))
+	out.Grow(len(b) * 3 / 2)
+
+	i := 0
+	n := len(b)
+	for i < n {
+		// Find maximal contiguous span of structurally valid CP932 sequences.
+		segStart := i
+		segAllASCII := true
+		for i < n {
+			c := b[i]
+			if c < 0x80 {
 				i++
 				continue
 			}
-			n = 2
-		} else if !isSingleByteValid(b[i]) {
-			out.WriteString(fmt.Sprintf("&#%04X", b[i]))
-			i++
-			continue
+			if isDBCSLeadByte(c) {
+				if i+1 >= n || !isDBCSTrailByte(b[i+1]) {
+					break
+				}
+				segAllASCII = false
+				i += 2
+				continue
+			}
+			if isSingleByteValid(c) {
+				segAllASCII = false
+				i++
+				continue
+			}
+			break
 		}
 
-		chunk := b[i : i+n]
-		dst, _, err := transform.Bytes(dec, chunk)
-		if err == nil && len(dst) > 0 {
-			out.WriteString(string(dst))
-		} else {
-			if n == 2 {
-				out.WriteString(fmt.Sprintf("&#%04X", uint16(b[i])<<8|uint16(b[i+1])))
+		if i > segStart {
+			seg := b[segStart:i]
+			if segAllASCII {
+				out.Write(seg)
 			} else {
-				out.WriteString(fmt.Sprintf("&#%04X", b[i]))
+				decodeValidSegment(&out, seg, dec, scratch)
 			}
 		}
-		i += n
+
+		if i < n {
+			writeHexEscape(&out, uint16(b[i]))
+			i++
+		}
 	}
-	return out.String(), nil
+	return out.String()
+}
+
+func decodeValidSegment(out *strings.Builder, seg []byte, dec transform.Transformer, scratch *[]byte) {
+	// Worst-case UTF-8 expansion from Shift-JIS is 3 bytes per 1 byte (half-width katakana).
+	need := len(seg) * 3
+	if cap(*scratch) < need {
+		*scratch = make([]byte, need)
+	}
+	dst := (*scratch)[:need]
+	dec.Reset()
+	nDst, nSrc, err := dec.Transform(dst, seg, true)
+	if err == nil && nSrc == len(seg) {
+		out.Write(dst[:nDst])
+		return
+	}
+
+	// Fallback: decode one character at a time using a tiny stack buffer to
+	// preserve exact "&#XXXX" escaping on any error.
+	var tiny [8]byte
+	for i := 0; i < len(seg); {
+		step := 1
+		if isDBCSLeadByte(seg[i]) && i+1 < len(seg) {
+			step = 2
+		}
+		dec.Reset()
+		nd, _, cerr := dec.Transform(tiny[:], seg[i:i+step], true)
+		if cerr == nil && nd > 0 {
+			out.Write(tiny[:nd])
+		} else if step == 2 {
+			writeHexEscape(out, uint16(seg[i])<<8|uint16(seg[i+1]))
+		} else {
+			writeHexEscape(out, uint16(seg[i]))
+		}
+		i += step
+	}
 }
 
 // EncodeScriptText encodes project text back to script bytes.
