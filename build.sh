@@ -2,8 +2,8 @@
 set -euo pipefail
 
 APP_NAME="hazuki"
-VERSION=$(git describe --tags --always --dirty 2>/dev/null || echo "dev")
-LDFLAGS="-s -w -X main.version=${VERSION}"
+VERSION="${VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo "dev")}"
+LDFLAGS="-s -w -X github.com/lllhhh2282/BGI-Hazuki-Go/pkg/cli.version=${VERSION}"
 
 PLATFORMS=(
     "windows/amd64"

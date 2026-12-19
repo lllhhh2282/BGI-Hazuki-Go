@@ -1,0 +1,134 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发布的已有 Git 标签（例如 v0.2.0）'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build & Publish Release
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Verify tag
+        run: |
+          if ! git rev-parse --verify --quiet "refs/tags/${RELEASE_TAG}" >/dev/null; then
+            echo "::error::Tag '${RELEASE_TAG}' does not exist."
+            exit 1
+          fi
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: Run vet and tests
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Build cross-platform binaries
+        env:
+          VERSION: ${{ env.RELEASE_TAG }}
+        run: |
+          rm -rf dist
+          bash build.sh
+          built_ver="$(./dist/hazuki-linux-amd64 version)"
+          echo "Verified binary version: ${built_ver}"
+          if [ "${built_ver}" != "${RELEASE_TAG}" ]; then
+            echo "::error::Expected binary version '${RELEASE_TAG}', got '${built_ver}'"
+            exit 1
+          fi
+
+      - name: Generate SHA256 checksums
+        working-directory: dist
+        run: |
+          LC_ALL=C sha256sum hazuki-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          NOTES_FILE="release-notes.md"
+
+          TAG_MSG=""
+          if [ "$(git cat-file -t "refs/tags/${RELEASE_TAG}" 2>/dev/null || true)" = "tag" ]; then
+            TAG_MSG="$(git for-each-ref --format='%(contents)' "refs/tags/${RELEASE_TAG}" | sed '/^-----BEGIN PGP SIGNATURE-----$/,$d')"
+          fi
+
+          AUTO_NOTES="$(gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+            -f tag_name="${RELEASE_TAG}" \
+            --jq '.body' 2>/dev/null || true)"
+
+          {
+            if [[ "$TAG_MSG" != "## BGI-Hazuki-Go"* ]]; then
+              printf '## BGI-Hazuki-Go %s\n\n' "${RELEASE_TAG}"
+            fi
+
+            if [ -n "$(printf '%s' "$TAG_MSG" | tr -d '[:space:]')" ]; then
+              printf '%s\n\n' "$TAG_MSG"
+            fi
+
+            if [ -n "$(printf '%s' "$AUTO_NOTES" | tr -d '[:space:]')" ]; then
+              printf '%s\n\n' "$AUTO_NOTES"
+            fi
+
+            cat <<'EOF'
+          ### 下载
+
+          | 平台 | 文件 |
+          |---|---|
+          | Windows amd64 | `hazuki-windows-amd64.exe` |
+          | Windows arm64 | `hazuki-windows-arm64.exe` |
+          | Linux amd64 | `hazuki-linux-amd64` |
+          | Linux arm64 | `hazuki-linux-arm64` |
+          | macOS amd64 | `hazuki-darwin-amd64` |
+          | macOS arm64 | `hazuki-darwin-arm64` |
+
+          ### SHA256 校验
+
+          ```
+          EOF
+            cat dist/SHA256SUMS.txt
+            printf '```\n'
+          } > "$NOTES_FILE"
+
+          flags=(
+            --title "BGI-Hazuki-Go ${RELEASE_TAG}"
+            --notes-file "$NOTES_FILE"
+          )
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" "${flags[@]}"
+            gh release upload "$RELEASE_TAG" dist/* --clobber
+          else
+            gh release create "$RELEASE_TAG" dist/* "${flags[@]}"
+          fi
